@@ -103,6 +103,17 @@ impl DiskStore {
         Some(data)
     }
 
+    /// Read cached bytes without mutating LRU order (residency/inspection probes).
+    pub fn peek_bytes(&self, cid: &str) -> Option<Vec<u8>> {
+        let meta = self.meta.lock().unwrap();
+        let row = meta.get(cid)?;
+        if row.expires_at_ms != 0 && now_ms() > row.expires_at_ms {
+            return None;
+        }
+        drop(meta);
+        std::fs::read(self.file_for(cid)).ok()
+    }
+
     pub fn file_path(&self, cid: &str) -> Option<PathBuf> {
         if self.has_block(cid) {
             Some(self.file_for(cid))

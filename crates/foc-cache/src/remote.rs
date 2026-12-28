@@ -124,11 +124,33 @@ impl RemoteStore {
 
         // Multi-source striping path
         if self.config.enable_multi_source && known_total >= self.config.min_stripe_bytes && urls.len() >= 2 {
-            match self.fetch_multi_source(piece_ref, &urls, known_total, priority).await {
+            let (result, contributors) = self.fetch_multi_source(piece_ref, &urls, known_total, priority).await;
+            match result {
                 Ok(bytes) => return Ok(bytes),
-                Err(e) => {
+                Err(FetchError::Integrity(_)) if !contributors.is_empty() => {
+                    // Stage 3.4 solo recovery: non-contributors first (ranked), then
+                    // contributors one-by-one under solo verification so the first
+                    // honest SP recovers the piece; corrupt solos are isolated.
+                    let non_contributors: Vec<String> =
+                        urls.iter().filter(|u| !contributors.contains(u)).cloned().collect();
+                    let ordered_contributors = self.stats.rank_urls(&contributors, known_total);
+                    let mut solo_order: Vec<String> = self.stats.rank_urls(&non_contributors, known_total);
+                    solo_order.extend(ordered_contributors);
+                    let parsed_solo = self.should_verify(piece_ref);
+                    for base in &solo_order {
+                        let url = Self::piece_url(base, &piece_ref.piece_cid);
+                        match self.get_verified(piece_ref, &url, parsed_solo.as_ref()).await {
+                            Ok(b) => return Ok(b),
+                            Err(FetchError::Integrity(_)) => {
+                                self.stats.record_solo_corruption(base);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    // fall through to IPFS/CDN below
+                }
+                Err(_) => {
                     // fall through to single-stream on range-unsupported etc.
-                    let _ = e;
                 }
             }
         }
@@ -305,13 +327,13 @@ impl RemoteStore {
         bases: &[String],
         total: u64,
         _priority: TransferPriority,
-    ) -> Result<Vec<u8>, FetchError> {
+    ) -> (Result<Vec<u8>, FetchError>, Vec<String>) {
         let parsed = self.should_verify(piece_ref);
         let tree_height = parsed.as_ref().map(|p| p.tree_height);
-        let map = Arc::new(
-            LogicalBlockMap::new(total, self.config.logical_block_shift as u32, tree_height, None)
-                .map_err(FetchError::Integrity)?,
-        );
+        let map = match LogicalBlockMap::new(total, self.config.logical_block_shift as u32, tree_height, None) {
+            Ok(m) => Arc::new(m),
+            Err(e) => return (Err(FetchError::Integrity(e)), Vec::new()),
+        };
         let writer_data = Arc::new(tokio::sync::Mutex::new(VecWriter(vec![0u8; total as usize])));
         let nblocks = map.block_count;
         // Assign block runs round-robin across providers, fetch ranges concurrently.
@@ -451,7 +473,7 @@ impl RemoteStore {
                     }
                 }
                 if !done {
-                    return Err(FetchError::Unavailable(format!("block {blk} could not be fetched")));
+                    return (Err(FetchError::Unavailable(format!("block {blk} could not be fetched"))), map.distinct_contributors());
                 }
             }
         }
@@ -471,23 +493,24 @@ impl RemoteStore {
                                     self.stats.record_multi_source_suspect(c);
                                 }
                             }
-                            return Err(FetchError::Integrity("PieceCIDv2 Merkle root mismatch (multi-source)".into()));
+                            return (Err(FetchError::Integrity("PieceCIDv2 Merkle root mismatch (multi-source)".into())), contributors);
                         }
                     }
                     Err(_) => {
-                        foc_core::piece_cid::verify_bytes(&piece_ref.piece_cid, &data)
-                            .map_err(|e| FetchError::Integrity(e.to_string()))?;
+                        if let Err(e) = foc_core::piece_cid::verify_bytes(&piece_ref.piece_cid, &data) {
+                            return (Err(FetchError::Integrity(e.to_string())), map.distinct_contributors());
+                        }
                     }
                 }
-            } else {
-                foc_core::piece_cid::verify_bytes(&piece_ref.piece_cid, &data)
-                    .map_err(|e| FetchError::Integrity(e.to_string()))?;
+            } else if let Err(e) = foc_core::piece_cid::verify_bytes(&piece_ref.piece_cid, &data) {
+                return (Err(FetchError::Integrity(e.to_string())), map.distinct_contributors());
             }
             // sanity: hasher agrees on length
             let mut h = PieceTreeHasher::new();
             h.update(&data);
             let _ = h;
         }
-        Ok(data)
+        let contributors = map.distinct_contributors();
+        (Ok(data), contributors)
     }
 }

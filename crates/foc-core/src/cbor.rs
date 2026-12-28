@@ -170,7 +170,76 @@ mod tests {
         let data = [0xa1, 0x67, b'v', b'e', b'r', b's', b'i', b'o', b'n', 0x01];
         let v = decode(&data).unwrap();
         assert_eq!(v.as_map_get("version").unwrap().as_int(), Some(1));
+        assert_eq!(decode(&encode(&v)).unwrap(), v);
         assert!(decode(&[0x18, 0x17]).is_err()); // non-shortest
         assert!(decode(&[0x1f]).is_err()); // indefinite
+    }
+}
+
+// ---------------- Encoder (manifest/test fixtures; canonical shortest-form) ----------------
+
+/// Encode a Value canonically (shortest-form heads, tag-42 links as 0x00-prefixed bytes).
+pub fn encode(value: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_into(value, &mut out);
+    out
+}
+
+fn write_head(out: &mut Vec<u8>, major: u8, n: u64) {
+    let m = major << 5;
+    if n < 24 {
+        out.push(m | n as u8);
+    } else if n <= 0xFF {
+        out.push(m | 24);
+        out.push(n as u8);
+    } else if n <= 0xFFFF {
+        out.push(m | 25);
+        out.extend_from_slice(&(n as u16).to_be_bytes());
+    } else if n <= 0xFFFF_FFFF {
+        out.push(m | 26);
+        out.extend_from_slice(&(n as u32).to_be_bytes());
+    } else {
+        out.push(m | 27);
+        out.extend_from_slice(&n.to_be_bytes());
+    }
+}
+
+fn encode_into(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Int(i) => {
+            if *i >= 0 {
+                write_head(out, 0, *i as u64);
+            } else {
+                write_head(out, 1, (-1i64 - *i) as u64);
+            }
+        }
+        Value::Bytes(b) => {
+            write_head(out, 2, b.len() as u64);
+            out.extend_from_slice(b);
+        }
+        Value::Text(s) => {
+            write_head(out, 3, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+        }
+        Value::List(items) => {
+            write_head(out, 4, items.len() as u64);
+            for it in items {
+                encode_into(it, out);
+            }
+        }
+        Value::Map(entries) => {
+            write_head(out, 5, entries.len() as u64);
+            for (k, v) in entries {
+                encode_into(&Value::Text(k.clone()), out);
+                encode_into(v, out);
+            }
+        }
+        Value::Link(cid) => {
+            write_head(out, 6, 42);
+            let mut prefixed = Vec::with_capacity(cid.len() + 1);
+            prefixed.push(0u8);
+            prefixed.extend_from_slice(cid);
+            encode_into(&Value::Bytes(prefixed), out);
+        }
     }
 }

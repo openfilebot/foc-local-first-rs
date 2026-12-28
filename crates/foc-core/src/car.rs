@@ -1,6 +1,7 @@
 //! CARv1 parsing and payload unwrapping. Port of `CarV1.kt`.
 
 use crate::cbor::{self, Value};
+use sha2::{Digest, Sha256};
 use crate::fbl::FblCids;
 
 const CODEC_RAW: u64 = 0x55;
@@ -245,9 +246,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn build_parse_unwrap_roundtrip() {
+        let payload = b"hello car world".to_vec();
+        let root = cid_for_bytes(CODEC_RAW, &payload);
+        let car = build_car(&[root.clone()], &[(root.clone(), payload.clone())]);
+        assert!(is_car_v1(&car));
+        let parsed = parse(&car).unwrap();
+        assert_eq!(parsed.root(), root.as_slice());
+        assert_eq!(unwrap_payload(&car).unwrap(), payload);
+    }
+
+    #[test]
     fn non_car_passthrough() {
         let raw = b"hello world not a car".to_vec();
         assert_eq!(unwrap_payload(&raw).unwrap(), raw);
         assert!(!is_car_v1(&raw));
     }
+}
+
+// ---------------- Writers / CID helpers (fixtures + upload side) ----------------
+
+fn write_uvarint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v > 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+/// CIDv1 bytes for `payload` under `codec` with sha2-256.
+pub fn cid_for_bytes(codec: u64, payload: &[u8]) -> Vec<u8> {
+    let mut h = Sha256::new();
+    h.update(payload);
+    let digest = h.finalize();
+    let mut cid = Vec::with_capacity(36);
+    write_uvarint(&mut cid, 1);
+    write_uvarint(&mut cid, codec);
+    write_uvarint(&mut cid, HASH_SHA2_256);
+    write_uvarint(&mut cid, 32);
+    cid.extend_from_slice(&digest);
+    cid
+}
+
+/// Build a CARv1 archive from `(cid, block)` pairs with the given roots.
+pub fn build_car(roots: &[Vec<u8>], blocks: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let header = Value::Map(vec![
+        ("roots".to_string(), Value::List(roots.iter().map(|r| Value::Link(r.clone())).collect())),
+        ("version".to_string(), Value::Int(1)),
+    ]);
+    let header_bytes = crate::cbor::encode(&header);
+    let mut out = Vec::new();
+    write_uvarint(&mut out, header_bytes.len() as u64);
+    out.extend_from_slice(&header_bytes);
+    for (cid, block) in blocks {
+        write_uvarint(&mut out, (cid.len() + block.len()) as u64);
+        out.extend_from_slice(cid);
+        out.extend_from_slice(block);
+    }
+    out
 }

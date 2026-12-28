@@ -1,5 +1,7 @@
 pub mod block_map;
 pub mod config;
+pub mod fbl_session;
+pub mod seekable;
 pub mod registry;
 pub mod remote;
 pub mod routing;
@@ -90,9 +92,93 @@ impl FocCache {
         self.registry.on_network_changed();
     }
 
-    /// True when the piece is already fully cached locally.
+    /// Local-only FBL residency, or None when not cached / not an FBL manifest.
+    pub fn fbl_residency(&self, piece_cid: &str) -> Option<fbl_session::FblResidency> {
+        let leaves = self.inspect_cached_manifest(piece_cid)?.1;
+        let present = leaves.iter().filter(|l| self.exists(&l.piece_cid)).count();
+        Some(if present == 0 {
+            fbl_session::FblResidency::ManifestOnly
+        } else if present == leaves.len() {
+            fbl_session::FblResidency::Complete
+        } else {
+            fbl_session::FblResidency::Partial
+        })
+    }
+
+    /// Declared FBL total from a cached manifest (hint only; never quota/accounting).
+    pub fn declared_fbl_size(&self, piece_cid: &str) -> Option<u64> {
+        let leaves = self.inspect_cached_manifest(piece_cid)?.1;
+        Some(leaves.iter().map(|l| l.length).sum())
+    }
+
+    fn inspect_cached_manifest(
+        &self,
+        piece_cid: &str,
+    ) -> Option<(Vec<u8>, Vec<foc_core::fbl::FblLeaf>)> {
+        let bytes = self.disk.as_ref()?.peek_bytes(piece_cid)?;
+        fbl_session::resolve_manifest(&bytes)
+    }
+
+    /// True when fully resident: single piece present, or FBL manifest + all leaves.
     pub fn has_complete_content(&self, piece_cid: &str) -> bool {
-        self.exists(piece_cid)
+        if !self.exists(piece_cid) {
+            return false;
+        }
+        match self.fbl_residency(piece_cid) {
+            None | Some(fbl_session::FblResidency::Complete) => true,
+            Some(_) => false,
+        }
+    }
+
+    pub fn open_seekable(self: Arc<Self>, piece_ref: PieceRef) -> seekable::SeekablePiece {
+        seekable::SeekablePiece::new(self, piece_ref)
+    }
+
+    pub async fn open_fbl_session(
+        self: Arc<Self>,
+        root_cid: Option<Vec<u8>>,
+        manifest_ref: PieceRef,
+        prefetch_in_background: bool,
+    ) -> Result<Arc<fbl_session::FblSession>, FetchError> {
+        fbl_session::FblSession::open(self, root_cid, manifest_ref, prefetch_in_background).await
+    }
+
+    /// Probe-and-open: None for legacy non-manifest pieces (cached manifest reused,
+    /// oversized manifests rejected before parsing).
+    pub async fn open_fbl_session_or_null(
+        self: Arc<Self>,
+        manifest_ref: PieceRef,
+        max_manifest_bytes: u64,
+        prefetch_in_background: bool,
+    ) -> Option<Arc<fbl_session::FblSession>> {
+        if manifest_ref.size > max_manifest_bytes && manifest_ref.size != 0 {
+            return None;
+        }
+        // Cached-manifest fast path (no network beyond local-first get).
+        let bytes = if self.exists(&manifest_ref.piece_cid) {
+            match self.get(&manifest_ref).await {
+                Ok(b) => b,
+                Err(_) => return None,
+            }
+        } else {
+            match self.get(&manifest_ref).await {
+                Ok(b) => b,
+                Err(_) => return None,
+            }
+        };
+        if bytes.is_empty() || bytes.len() as u64 > max_manifest_bytes {
+            return None;
+        }
+        let probe = &bytes[..bytes.len().min(64 * 1024)];
+        if !foc_core::car::is_fbl_manifest_candidate_prefix(probe) && fbl_session::resolve_manifest(&bytes).is_none() {
+            return None;
+        }
+        if fbl_session::resolve_manifest(&bytes).is_none() {
+            return None;
+        }
+        fbl_session::FblSession::open(self, None, manifest_ref, prefetch_in_background)
+            .await
+            .ok()
     }
 
     /// Local-first get: disk hit returns immediately; otherwise fetch, verify, install.
