@@ -222,6 +222,28 @@ impl EndpointStats {
         e.last_success_ms = now;
     }
 
+    /// Goodput + 206 capability from a completed Range body (no header sample taken).
+    pub fn record_range_success(&self, url: &str, bytes: u64, body_duration_ms: i64) {
+        let now = self.now();
+        let key = self.entry_for(url);
+        let mut map = self.entries.lock().unwrap();
+        let e = map.entry(key).or_default();
+        e.range_capability = RangeCapability::Verified206;
+        e.range_unsupported_until_ms = 0;
+        if bytes > 0 {
+            let dur = (body_duration_ms.max(1)) as f64;
+            let instant = (bytes as f64 * 1000.0 / dur).clamp(MIN_GOODPUT_BPS, MAX_GOODPUT_BPS);
+            let decayed = decayed_goodput(e, now);
+            let weight = (bytes as f64 / GOODPUT_FULL_WEIGHT_BYTES).clamp(0.08, 1.0);
+            let alpha = GOODPUT_EWMA_ALPHA * weight;
+            e.goodput_bps = ewma(decayed, instant, alpha);
+            e.last_goodput_update_ms = now;
+        }
+        e.last_success_ms = now;
+        e.consecutive_failures = 0;
+        e.backoff_until_ms = 0;
+    }
+
     pub fn record_range_supported(&self, url: &str) {
         let key = self.entry_for(url);
         let mut map = self.entries.lock().unwrap();

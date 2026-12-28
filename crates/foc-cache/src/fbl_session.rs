@@ -148,6 +148,10 @@ impl FblSession {
         self.leaves.iter().map(|l| l.piece_cid.clone()).collect()
     }
 
+    fn cached_leaf_len(&self, index: usize) -> Option<u64> {
+        self.fetched_lengths.lock().unwrap().get(&index).copied()
+    }
+
     fn leaf_ref_for(&self, leaf: &FblLeaf) -> PieceRef {
         PieceRef {
             piece_cid: leaf.piece_cid.clone(),
@@ -175,7 +179,7 @@ impl FblSession {
         for (i, leaf) in self.leaves.iter().enumerate() {
             if leaf.length > 0 {
                 total += leaf.length;
-            } else if let Some(n) = self.fetched_lengths.lock().unwrap().get(&i).copied() {
+            } else if let Some(n) = self.cached_leaf_len(i) {
                 total += n;
             } else {
                 let payload = self.load_leaf_payload(i).await?;
@@ -259,7 +263,7 @@ impl FblSession {
             let seg_len = if self.leaves[i].length > 0 {
                 self.leaves[i].length
             } else {
-                self.fetched_lengths.lock().unwrap().get(&i).copied().unwrap_or(0)
+                self.cached_leaf_len(i).unwrap_or(0)
             };
             // Unknown-length leaf: fetch to learn its length before deciding overlap.
             let (payload, seg_len) = if seg_len == 0 {

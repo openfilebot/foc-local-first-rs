@@ -357,6 +357,7 @@ impl RemoteStore {
             handles.push(tokio::spawn(async move {
                 let (s_byte, e_byte) = map_c.byte_range_for_blocks(start_block, end_block);
                 let url = Self::piece_url(&base_c, &cid);
+                let fetch_start = std::time::Instant::now();
                 stats.stream_acquired(&url);
                 let range = format!("bytes={s_byte}-{e_byte}");
                 let resp = http.get(&url).header("Range", &range).header("Accept-Encoding", "identity").send().await;
@@ -405,6 +406,7 @@ impl RemoteStore {
                                     map_c.release_worker_blocks(i as i32, start_block, end_block);
                                     return Err(format!("range body len {} != {expected_len}", body.len()));
                                 }
+                                stats.record_range_success(&url, expected_len as u64, fetch_start.elapsed().as_millis() as i64);
                                 // commit block by block
                                 let mut off = 0usize;
                                 let mut w = writer_c.lock().await;

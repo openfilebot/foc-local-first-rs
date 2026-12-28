@@ -266,9 +266,21 @@ async fn chaos_corrupt_stripe_recovers_solo() {
     let pref = PieceRef::new(cid, big.len() as u64, vec![corrupt.clone(), good.clone()]);
     let got = cache.get(&pref).await.unwrap();
     assert_eq!(got, big);
-    // corrupt origin solo-verified during recovery and probationed; good origin clean
-    assert!(cache.stats().snapshot(&corrupt).solo_corruption_count >= 1, "corrupt must be isolated");
+    // Unattributed multi-source mismatch: both contributors marked suspect,
+    // neither falsely banned as solo-corrupt (honest-first solo recovery may
+    // succeed before the corrupt origin is ever solo-tried).
+    assert!(cache.stats().snapshot(&corrupt).suspect_multi_source_count >= 1, "corrupt must be marked suspect");
     assert_eq!(cache.stats().snapshot(&good).solo_corruption_count, 0);
+
+    // Attributable case: corrupt-only small piece fails solo verification and
+    // the sole origin is probationed as solo-corrupt.
+    let small = vec![5u8; 4000];
+    let small_cid = compute_piece_cid_v2(&small);
+    let corrupt_small = spawn(one_piece_map(&small_cid, small.clone()), Mode::Corrupt);
+    let cache2 = FocCache::new(Config::desktop_or_mobile(tmpdir("chaos1b"))).unwrap();
+    let pref2 = PieceRef::new(small_cid, small.len() as u64, vec![corrupt_small.clone()]);
+    assert!(cache2.get(&pref2).await.is_err(), "corrupt bytes must fail verification");
+    assert!(cache2.stats().snapshot(&corrupt_small).solo_corruption_count >= 1, "solo corrupt must be isolated");
 }
 
 #[tokio::test]

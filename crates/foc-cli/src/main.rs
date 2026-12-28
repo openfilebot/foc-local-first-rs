@@ -79,8 +79,48 @@ async fn run(args: &[String]) -> i32 {
             }
         }
         Some("bench") => {
-            eprintln!("bench: live calibration/mainnet matrix runs via `probe` + `fetch`; JSON report format matches foc-local-first-android/benchmarks/ (see docs/05).");
-            0
+            // foc-cli bench --piece <cid> [--chain calibration|mainnet] [--urls a,b]
+            //               [--max-providers N] [--size N] [--sha256 HEX] [--out PATH]
+            let opt = |name: &str| -> Option<String> {
+                args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+            };
+            let Some(piece) = opt("--piece") else {
+                eprintln!("bench requires --piece <cid>");
+                return 2;
+            };
+            let mut params = foc_cache::bench::BenchParams {
+                piece_cid: piece,
+                chain: parse_chain(args),
+                urls: opt("--urls")
+                    .map(|s| s.split(',').map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).collect())
+                    .unwrap_or_default(),
+                expected_bytes: opt("--size").and_then(|s| s.parse().ok()).unwrap_or(0),
+                expected_sha256: opt("--sha256"),
+                ..Default::default()
+            };
+            if let Some(n) = opt("--max-providers").and_then(|s| s.parse().ok()) {
+                params.max_providers = n;
+            }
+            match foc_cache::bench::run_benchmark(&params).await {
+                Ok(report) => {
+                    let json = serde_json::to_string_pretty(&report).unwrap_or_default();
+                    // serde_json via foc-cache re-export path: fall back to stdout
+                    if let Some(out) = opt("--out") {
+                        if let Err(e) = std::fs::write(&out, &json) {
+                            eprintln!("{e}");
+                            return 1;
+                        }
+                        eprintln!("wrote bench report to {out}");
+                    } else {
+                        println!("{json}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("bench failed: {e}");
+                    1
+                }
+            }
         }
         _ => usage(),
     }

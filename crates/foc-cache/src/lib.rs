@@ -1,6 +1,9 @@
+pub mod bench;
 pub mod block_map;
 pub mod config;
 pub mod fbl_session;
+pub mod fee;
+pub mod media;
 pub mod seekable;
 pub mod registry;
 pub mod remote;

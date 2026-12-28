@@ -28,15 +28,8 @@ impl SeekablePiece {
     }
 
     pub fn with_control(cache: Arc<FocCache>, piece_ref: PieceRef, control: Arc<TransferControl>) -> Self {
-        // Seed known total from PieceCIDv2 / declared size (headers not needed).
-        let known = foc_core::piece_cid::piece_cid_v2_raw_size(&piece_ref.piece_cid)
-            .or(if piece_ref.size > 0 { Some(piece_ref.size) } else { None });
-        if let Some(total) = known {
-            let c = control.clone();
-            tokio::spawn(async move {
-                *c.known_total_bytes.lock().await = Some(total);
-            });
-        }
+        // Known total is derived synchronously in total_bytes() from PieceCIDv2 /
+        // declared size, so construction never needs a runtime context (FFI-safe).
         Self {
             cache,
             piece_ref,

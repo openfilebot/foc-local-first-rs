@@ -1,0 +1,125 @@
+{
+  "benchmark": "foc-cache-live-calibration-multi-provider",
+  "recordedAt": "2026-12-28T17:30:07Z",
+  "network": "filecoin-calibration",
+  "chainId": 314159,
+  "piece": {
+    "pieceCid": "bafkzcibftx766ayulcjeok7lxsudn6niqncsnq6eojujmygtjltl7dyktw6mam3zoi4q",
+    "carByteLength": 25165923,
+    "carSha256": "b775e82c5c68903bc66667a2cafd1a1d56c067f286948c8086f9ec8baad6a802",
+    "verifiedPieceCidV2": true
+  },
+  "servingProviderCount": 5,
+  "soloProviderProfiles": [
+    {
+      "providerId": 23,
+      "name": "🚀🚀🚀🚀🚀🚀",
+      "serviceUrl": "https://ca-test.660688.xyz",
+      "status": "ok",
+      "elapsedMs": 3960,
+      "goodputMBps": 6.061,
+      "goodputMbps": 50.84
+    },
+    {
+      "providerId": 9,
+      "name": "ezpdpz-calib",
+      "serviceUrl": "https://calib.ezpdpz.net",
+      "status": "failed_or_timeout"
+    },
+    {
+      "providerId": 2,
+      "name": "ezpdpz-calib2",
+      "serviceUrl": "https://calib2.ezpdpz.net",
+      "status": "failed_or_timeout"
+    },
+    {
+      "providerId": 62,
+      "name": "Coooool Calib",
+      "serviceUrl": "https://curio-pdp-test.coooool.de",
+      "status": "ok",
+      "elapsedMs": 8092,
+      "goodputMBps": 2.966,
+      "goodputMbps": 24.88
+    },
+    {
+      "providerId": 61,
+      "name": "stax-infra-calib-4002",
+      "serviceUrl": "https://calib-pdp.stax-infra.com",
+      "status": "ok",
+      "elapsedMs": 6142,
+      "goodputMBps": 3.908,
+      "goodputMbps": 32.78
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "1sp",
+      "label": "1-SP Single-Stream",
+      "candidateProviders": 1,
+      "multiSourceEnabled": false,
+      "warmEndpointStats": false,
+      "initialActiveStreams": 1,
+      "maxStreamsPerPiece": 1,
+      "elapsedMs": 4093,
+      "goodputMBps": 5.864,
+      "goodputMbps": 49.19,
+      "speedupVsEndorsedPrimary": 1.0,
+      "contributingProviders": 1,
+      "contributorUrls": [
+        "https://ca-test.660688.xyz"
+      ],
+      "peakConcurrentStreams": 1,
+      "suffixSplits": 0,
+      "selectiveHedges": 0,
+      "duplicateBytes": 0,
+      "duplicateBytePercent": 0.0
+    },
+    {
+      "id": "2sp",
+      "label": "2-SP Multi-Source Striping",
+      "candidateProviders": 2,
+      "multiSourceEnabled": true,
+      "warmEndpointStats": false,
+      "initialActiveStreams": 2,
+      "maxStreamsPerPiece": 2,
+      "elapsedMs": 7251,
+      "goodputMBps": 3.31,
+      "goodputMbps": 27.77,
+      "speedupVsEndorsedPrimary": 0.56,
+      "contributingProviders": 2,
+      "contributorUrls": [
+        "https://ca-test.660688.xyz",
+        "https://curio-pdp-test.coooool.de"
+      ],
+      "peakConcurrentStreams": 2,
+      "suffixSplits": 0,
+      "selectiveHedges": 0,
+      "duplicateBytes": 0,
+      "duplicateBytePercent": 0.0
+    },
+    {
+      "id": "3sp",
+      "label": "3-SP Multi-Source Striping",
+      "candidateProviders": 3,
+      "multiSourceEnabled": true,
+      "warmEndpointStats": false,
+      "initialActiveStreams": 3,
+      "maxStreamsPerPiece": 3,
+      "elapsedMs": 7770,
+      "goodputMBps": 3.089,
+      "goodputMbps": 25.91,
+      "speedupVsEndorsedPrimary": 0.53,
+      "contributingProviders": 3,
+      "contributorUrls": [
+        "https://ca-test.660688.xyz",
+        "https://curio-pdp-test.coooool.de",
+        "https://calib-pdp.stax-infra.com"
+      ],
+      "peakConcurrentStreams": 3,
+      "suffixSplits": 0,
+      "selectiveHedges": 0,
+      "duplicateBytes": 0,
+      "duplicateBytePercent": 0.0
+    }
+  ]
+}

@@ -7,3 +7,4 @@ edition = "2021"
 foc-core = { path = "../foc-core" }
 foc-cache = { path = "../foc-cache" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+serde_json = "1"

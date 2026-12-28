@@ -14,11 +14,15 @@
   (2-leaf MRU, per-leaf SHA-256, prefetch, residency, `openFblSessionOrNull`),
   Stage 3.4 solo recovery (non-contributors first, solo-corruption isolation),
   chaos tests (corrupt/poison/Range-200/slow SPs) — done.
-- **M4** webOS Mode B media server + `haven_native` linkage.
+- **M4** webOS Mode B: FEE decryptor + loopback media Range server +
+  `foc-ffi` publish API + live calibration benchmark (`foc-cli bench`,
+  Android-shaped JSON in `benchmarks/`) — done. `haven_native` linkage
+  (vendoring `foc-ffi` into `packages/haven_native/rust`) is the remaining
+  integration step in `webos-openfilebot`.
 
 ## Verification
 
-- `cargo test --workspace` (38 tests) must pass on host and
+- `cargo test --workspace` (49 tests) must pass on host and
   `cargo check -p foc-core --target armv7-unknown-linux-gnueabi` on the TV target.
 - Live benchmark JSON stays comparable with
   `foc-local-first-android/benchmarks/calibration-multi-provider-benchmark.json`.
