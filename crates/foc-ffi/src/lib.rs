@@ -44,6 +44,24 @@ fn guard<T, F: FnOnce() -> Result<T, String>>(f: F) -> Result<T, String> {
     }
 }
 
+fn build_piece_ref(cid: &str, size: u64, chain: u32, urls_csv: Option<&str>) -> foc_cache::config::PieceRef {
+    let urls: Vec<String> = urls_csv
+        .map(|s| s.split(',').map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).collect())
+        .unwrap_or_default();
+    let mut pref = foc_cache::config::PieceRef::new(cid.to_string(), size, urls);
+    if chain == 1 {
+        pref.chain = foc_cache::config::FocChain::Calibration;
+    }
+    pref
+}
+
+fn opt_cstr(ptr: *const c_char) -> Result<Option<String>, String> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|e| e.to_string())?.to_string()))
+}
+
 fn with_cache<R, F: FnOnce(&mut CacheHandle) -> Result<R, String>>(handle: u64, f: F) -> Result<R, String> {
     let mut g = HANDLES.lock().map_err(|_| "handle registry poisoned".to_string())?;
     let map = g.as_mut().ok_or("no caches created")?;
@@ -110,6 +128,38 @@ pub extern "C" fn foc_cache_get(
             *out_len = len;
         }
         Ok(len as c_int)
+    }) {
+        Ok(n) => n,
+        Err(e) => {
+            set_error(&e);
+            -1
+        }
+    }
+}
+
+/// Extended fetch: explicit size, chain (0 mainnet / 1 calibration) and
+/// comma-separated provider service URLs (NULL = on-chain discovery).
+#[no_mangle]
+pub extern "C" fn foc_cache_get_ex(
+    handle: u64,
+    piece_cid_utf8: *const c_char,
+    size: u64,
+    chain: u32,
+    urls_csv_utf8: *const c_char,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> c_int {
+    match guard(|| {
+        if piece_cid_utf8.is_null() || out_ptr.is_null() || out_len.is_null() {
+            return Err("null argument".to_string());
+        }
+        let cid = unsafe { CStr::from_ptr(piece_cid_utf8) }.to_str().map_err(|e| e.to_string())?.to_string();
+        let urls = opt_cstr(urls_csv_utf8)?;
+        let bytes = with_cache(handle, |h| {
+            let pref = build_piece_ref(&cid, size, chain, urls.as_deref());
+            h.runtime.block_on(h.cache.get(&pref)).map_err(|e| e.to_string())
+        })?;
+        set_out_bytes(bytes, out_ptr, out_len)
     }) {
         Ok(n) => n,
         Err(e) => {
@@ -230,8 +280,24 @@ fn publish_url(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> Result<c_int, String> {
+    publish_url_ex(server_handle, file, piece_cid, 0, 0, None, mime, fee_key, out_ptr, out_len)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_url_ex(
+    server_handle: u64,
+    file: i64,
+    piece_cid: &str,
+    size: u64,
+    chain: u32,
+    urls_csv: Option<&str>,
+    mime: &str,
+    fee_key: Option<Vec<u8>>,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> Result<c_int, String> {
     let url = with_server(server_handle, |h| {
-        let pref = foc_cache::config::PieceRef::new(piece_cid.to_string(), 0, vec![]);
+        let pref = build_piece_ref(piece_cid, size, chain, urls_csv);
         let seekable = std::sync::Arc::new(foc_cache::seekable::SeekablePiece::new(h.cache.clone(), pref));
         let source: std::sync::Arc<dyn foc_cache::media::RangeSource> = match fee_key {
             None => seekable,
@@ -261,6 +327,43 @@ pub extern "C" fn foc_media_publish_piece(
     out_len: *mut usize,
 ) -> c_int {
     match guard(|| publish_url(server, file, &cstr(piece_cid_utf8)?, &cstr(mime_utf8)?, None, out_ptr, out_len)) {
+        Ok(n) => n,
+        Err(e) => {
+            set_error(&e);
+            -1
+        }
+    }
+}
+
+/// Extended publish: explicit size, chain (0 mainnet / 1 calibration) and
+/// comma-separated provider service URLs (NULL = on-chain discovery).
+#[no_mangle]
+pub extern "C" fn foc_media_publish_piece_ex(
+    server: u64,
+    file: i64,
+    piece_cid_utf8: *const c_char,
+    size: u64,
+    chain: u32,
+    urls_csv_utf8: *const c_char,
+    mime_utf8: *const c_char,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> c_int {
+    match guard(|| {
+        let urls = opt_cstr(urls_csv_utf8)?;
+        publish_url_ex(
+            server,
+            file,
+            &cstr(piece_cid_utf8)?,
+            size,
+            chain,
+            urls.as_deref(),
+            &cstr(mime_utf8)?,
+            None,
+            out_ptr,
+            out_len,
+        )
+    }) {
         Ok(n) => n,
         Err(e) => {
             set_error(&e);
