@@ -15,8 +15,16 @@ Implemented in `crates/foc-ffi` (links into `haven_native` as one
 
 ## webOS modes
 
-- **Mode A (`FocByteSource`)**: Dart calls `foc_cache_get` / range reads and
-  feeds bytes to the player — zero native media changes.
+- **Mode A (`FocByteSource`, the TV's data path)**: Dart wraps
+  `foc_stream_open_piece` / `foc_stream_open_ipfs` + `foc_stream_length` /
+  `foc_stream_read` (`foc-cache::stream::StreamingPiece`) as a `ByteSource`;
+  the proven Dart CAR/FBL/FEE layers and loopback `MediaServer` sit on top.
+  Reads fetch only their covering blocks, multiplexed across SPs, into a
+  bounded RAM window; overflow of sealed blocks spills to a small disk cache
+  (`Config::stream_disk_cache_bytes`, 64 MiB on `smart_tv`) and is read back
+  on hit instead of re-asking an SP. Decrypted plaintext never spills.
+  `smart_tv` sets `CdnPolicy::Disabled` and Dart builds no FilBeam/gateway
+  URL at all, so the FOC CDN is unreachable from the TV app.
 - **Mode B (native data plane)**: implemented. `foc-cache::media` serves
   published `RangeSource`s (memory / `SeekablePiece` / `FblSession` /
   FEE-decrypted) from `127.0.0.1:0` under a random secret path, with
