@@ -6,7 +6,8 @@ Implemented in `crates/foc-ffi` (links into `haven_native` as one
 ## C ABI
 
 - Opaque `u64` handles: `foc_cache_new(dir, smart_tv)`, `foc_cache_get`,
-  `foc_free_bytes`, `foc_cache_free`, `foc_abi_version`, `foc_last_error`
+  `foc_cache_stream_spill_bytes`, `foc_free_bytes`, `foc_cache_free`,
+  `foc_abi_version`, `foc_last_error`
   (thread-local). Every entry point runs under `catch_unwind`
   (`panic = "unwind"` in the workspace release profile).
 - The FFI layer owns a Tokio runtime per handle so Dart/Swift callers never
