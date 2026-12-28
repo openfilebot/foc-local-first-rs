@@ -16,9 +16,13 @@
   chaos tests (corrupt/poison/Range-200/slow SPs) — done.
 - **M4** webOS Mode B: FEE decryptor + loopback media Range server +
   `foc-ffi` publish API + live calibration benchmark (`foc-cli bench`,
-  Android-shaped JSON in `benchmarks/`) — done. `haven_native` linkage
-  (vendoring `foc-ffi` into `packages/haven_native/rust`) is the remaining
-  integration step in `webos-openfilebot`.
+  Android-shaped JSON in `benchmarks/`) — done. `haven_native` linkage is
+  also done in `webos-openfilebot`: foc crates are vendored under
+  `packages/haven_native/rust/vendor/` (re-sync with
+  `tool/sync_foc_vendor.sh`), re-exported from `libhaven_native.so`
+  (13 `foc_*` symbols alongside the 19 `haven_*`), and bound from Dart via
+  `package:haven_native/foc_native.dart` (`FocNative.tryOpen()` returns null
+  on older libraries so the Dart Mode A pipeline keeps working).
 
 ## Verification
 
