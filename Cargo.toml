@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["crates/foc-core", "crates/foc-cache", "crates/foc-ffi", "crates/foc-cli"]
+
+
+[profile.release]
+panic = "unwind"
