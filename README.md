@@ -1,5 +1,32 @@
 # foc-local-first-rs
 
+## Native sealed playback (foc-cache 0.4.0)
+
+Use the scoped constructors for FEE ciphertext. The legacy piece constructor
+does not select a LAN retrieval policy. Supply trusted offline metadata before
+opening the session; a failed probe is not treated as a plaintext file.
+
+```rust,ignore
+let session = ContentSession::prepare_multipart(
+    cache.clone(), &manifest, &root, RetrievalPolicy::LocalOnly,
+    &gateways, max_leaf_bytes, mime.clone(),
+).await?;
+session.unlock(&key).await?;
+session.warmup(Some(0), 4096, None, file_id).await?;
+server.publish(file_id, session.clone(), &mime);
+// Use server.url_of(file_id) with the local player. On teardown:
+server.withdraw(file_id);
+session.close();
+```
+
+For a single raw block use `ContentSession::prepare_raw(cache.clone(),
+&content, policy, &gateways, mime.clone()).await?` instead. Multipart warmup
+can fetch one additional verified ciphertext leaf. Partial raw LAN ranges
+are authenticated by FEE on demand, not reported as durable or buffered
+blocks. RemoteOnly skips lookahead and plaintext retention; each independent
+read checks the provider again. After a network change, notify the cache
+and reopen network-dependent sessions with newly authorized gateways.
+
 ## Multipart ciphertext (foc-cache 0.3.0)
 
 Use `cache.open_multipart(&manifest, &root, policy, &gateways, max_leaf_bytes).await?`

@@ -1,5 +1,6 @@
 use foc_cache::{
     config::{Config, PieceRef},
+    content::ContentSession,
     fee::seal_stream,
     lan::{LanGateway, RawContentRef, RetrievalPolicy::*},
     media::{FeeRangeSource, RangeSource},
@@ -97,6 +98,101 @@ async fn network_change_revokes_inflight_and_late_gateways_without_fallback() {
     fresh.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/{}\r\nContent-Length: 2\r\n\r\n", f.sealed.len()).as_bytes()).await.unwrap();
     fresh.write_all(&f.sealed[..2]).await.unwrap();
     assert_eq!(task.await.unwrap().unwrap(), f.sealed[..2]);
+}
+
+#[tokio::test]
+async fn native_raw_probe_preserves_unavailable_and_device_scope() {
+    let mut f = Fixture::new();
+    let trap = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    f.content.car_piece.as_mut().unwrap().provider_service_urls =
+        vec![format!("http://{}", trap.local_addr().unwrap())];
+    let missing = f.cache(false);
+    let failure = ContentSession::prepare_raw(
+        missing.clone(),
+        &f.content,
+        LocalOnly,
+        &[],
+        "video/test".into(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(
+        failure.code,
+        foc_cache::media::MediaErrorCode::PieceUnavailable
+    );
+    drop(missing);
+
+    let cache = f.cache(true);
+    let session = ContentSession::prepare_raw(
+        cache.clone(),
+        &f.content,
+        DeviceOnly,
+        &[],
+        "video/test".into(),
+    )
+    .await
+    .unwrap();
+    session.unlock(&KEY).await.unwrap();
+    cache.on_network_changed();
+    assert_eq!(session.buffer_status().buffered_end, f.plain.len() as u64);
+    assert_eq!(
+        session.read_at(4090, 16).await.unwrap(),
+        f.plain[4090..4106]
+    );
+    session.close();
+    assert!(session.read_at(0, 1).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), trap.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn native_remote_only_rechecks_provider_even_for_decrypted_chunks() {
+    let mut f = Fixture::new();
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    f.content.car_piece.as_mut().unwrap().provider_service_urls =
+        vec![format!("http://{}", provider.local_addr().unwrap())];
+    let cache = f.cache(true);
+    let car = f.car.clone();
+    let server = tokio::spawn(async move {
+        // Envelope, unlock, first read, repeated read. Only the last fails.
+        for n in 0..4 {
+            let (mut socket, _) = provider.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+                assert!(request.len() < 8192);
+            }
+            assert!(request.starts_with(b"GET /piece/"));
+            let mut response = car.clone();
+            if n == 3 {
+                *response.last_mut().unwrap() ^= 1;
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response.len()
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(&response).await.unwrap();
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let session =
+            ContentSession::prepare_raw(cache, &f.content, RemoteOnly, &[], "audio/test".into())
+                .await
+                .unwrap();
+        session.unlock(&KEY).await.unwrap();
+        assert_eq!(session.read_at(0, 5).await.unwrap(), f.plain[..5]);
+        assert_eq!(session.buffer_status().buffered_ahead, 0);
+        assert!(session.read_at(0, 5).await.is_err());
+        session.close();
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -305,7 +401,7 @@ async fn lan_sealed_ranges_authenticate_before_plaintext() {
         )
         .unwrap();
         let reader = cache
-            .open_raw_content(&f.content, LocalOnly, &[gateway])
+            .open_raw_content(&f.content, LocalOnly, std::slice::from_ref(&gateway))
             .await
             .unwrap();
         let mut body = f.sealed.clone();
@@ -339,6 +435,21 @@ async fn lan_sealed_ranges_authenticate_before_plaintext() {
         } else {
             assert_eq!(result.unwrap(), f.plain[8188..8208]);
         }
+        let session = ContentSession::prepare_raw(
+            cache.clone(), &f.content, LocalOnly, &[gateway], "video/test".into(),
+        ).await.unwrap();
+        session.unlock(&KEY).await.unwrap();
+        let native = session.read_unlocked(8188, 20).await;
+        if corrupt {
+            assert!(matches!(native, Err(FetchError::Integrity(_))));
+        } else {
+            assert_eq!(native.unwrap(), f.plain[8188..8208]);
+        }
+        // Authenticated plaintext does not promote provisional raw ranges.
+        assert_eq!(session.buffer_status().buffered_ahead, 0);
+        cache.on_network_changed();
+        assert!(session.read_unlocked(0, 1).await.is_err());
+        session.close();
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
     }

@@ -166,6 +166,145 @@ fn build_fbl(leaf_payloads: &[Vec<u8>]) -> FblFixture {
 }
 
 #[tokio::test]
+async fn native_scoped_playback_prefetches_only_verified_lan_leaves() {
+    use foc_cache::content::ContentSession;
+    use foc_cache::fee::seal_stream;
+    use foc_cache::lan::{LanGateway, RawContentRef, RetrievalPolicy::*};
+    use foc_cache::media::RangeSource;
+    use foc_cache::store::DiskStore;
+    use foc_core::fbl::FblCids;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::timeout;
+
+    let key = [31; 32];
+    let plain: Vec<u8> = (0..9203).map(|n| (n % 211) as u8).collect();
+    let sealed = seal_stream(&plain, &key, &[1, 2, 3, 4, 5, 6, 7], 4096).unwrap();
+    let leaves = vec![sealed[..5000].to_vec(), sealed[5000..].to_vec()];
+    let fx = build_fbl(&leaves);
+    let inner = &fx.pieces[&fx.manifest_ref_cid];
+    let raw = cid_for_bytes(0x55, inner);
+    let outer = build_car(std::slice::from_ref(&raw), &[(raw.clone(), inner.clone())]);
+    let id = compute_piece_cid_v2(&outer);
+    let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = match listener.local_addr().unwrap() {
+        std::net::SocketAddr::V4(addr) => addr,
+        _ => unreachable!(),
+    };
+    let wait = Duration::from_secs(3);
+    let gateways = [LanGateway::new(addr, wait).unwrap()];
+    let manifest = RawContentRef {
+        encrypted_root_cid: FblCids::encode(&raw).unwrap(),
+        logical_size: inner.len() as u64,
+        car_piece: Some(PieceRef::new(
+            id.clone(),
+            outer.len() as u64,
+            vec![format!("http://{}", provider.local_addr().unwrap())],
+        )),
+    };
+    let dir = tmpdir("native-scoped");
+    {
+        let disk = DiskStore::open(&dir, 1024 * 1024, Duration::ZERO).unwrap();
+        disk.put(&id, &outer).unwrap();
+        let first = &fx.leaf_piece_cids[0];
+        disk.put(first, &fx.pieces[first]).unwrap();
+    }
+    let mut config = Config::desktop_or_mobile(dir);
+    config.enable_provider_lookup = false;
+    let cache = Arc::new(FocCache::new(config).unwrap());
+    let prepare = |policy| {
+        ContentSession::prepare_multipart(
+            cache.clone(),
+            &manifest,
+            &fx.root_cid,
+            policy,
+            &gateways,
+            8192,
+            "audio/test".into(),
+        )
+    };
+    let offline = prepare(DeviceOnly).await.unwrap();
+    offline.unlock(&key).await.unwrap();
+    assert!(offline.read_at(4095, 2).await.is_err());
+    offline.close();
+    assert!(timeout(Duration::from_millis(50), listener.accept())
+        .await
+        .is_err());
+
+    let session = prepare(LocalOnly).await.unwrap();
+    assert!(session.needs_key());
+    assert!(session.read_at(0, 1).await.is_err());
+    assert!(session.unlock(&[0; 32]).await.is_err());
+    session.unlock(&key).await.unwrap();
+    assert_eq!(session.logical_length(), plain.len() as u64);
+    assert_eq!(session.buffer_status().buffered_end, 4096);
+    session.warmup(Some(0), 100, None, 1).await.unwrap();
+    let (mut socket, _) = timeout(wait, listener.accept()).await.unwrap().unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        request.push(socket.read_u8().await.unwrap());
+        assert!(request.len() < 8192);
+    }
+    let cid = FblCids::encode(&cid_for_bytes(0x55, &leaves[1])).unwrap();
+    assert!(request.starts_with(format!("GET /ipfs/{cid}?format=raw ").as_bytes()));
+    assert_eq!(session.buffer_status().buffered_end, 4096);
+    socket
+        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    drop(socket);
+    // A failed prefetch cannot poison the slot or upgrade the caller's policy.
+    let foreground = session.clone();
+    let retry = tokio::spawn(async move { foreground.read_at(4095, 4098).await });
+    let (mut socket, _) = timeout(wait, listener.accept()).await.unwrap().unwrap();
+    let mut second = Vec::new();
+    while !second.ends_with(b"\r\n\r\n") {
+        second.push(socket.read_u8().await.unwrap());
+        assert!(second.len() < 8192);
+    }
+    assert!(second.starts_with(format!("GET /ipfs/{cid}?format=raw ").as_bytes()));
+    assert_eq!(session.buffer_status().buffered_end, 4096);
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        leaves[1].len()
+    );
+    socket.write_all(header.as_bytes()).await.unwrap();
+    socket.write_all(&leaves[1]).await.unwrap();
+    assert_eq!(
+        timeout(wait, retry).await.unwrap().unwrap().unwrap(),
+        plain[4095..8193]
+    );
+    assert_eq!(session.buffer_status().buffered_end, plain.len() as u64);
+    let server = foc_cache::media::MediaServer::start().await.unwrap();
+    server.publish(1, session.clone(), "audio/mpeg");
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(wait)
+        .build()
+        .unwrap()
+        .get(server.url_of(1))
+        .header("Range", "bytes=4090-8199")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 206);
+    assert_eq!(response.headers()["content-range"], "bytes 4090-8199/9203");
+    assert_eq!(&response.bytes().await.unwrap()[..], &plain[4090..8200]);
+    server.withdraw(1);
+    server.close();
+    assert!(session.read_at(u64::MAX, 2).await.is_err());
+    cache.on_network_changed();
+    assert!(session.read_at(0, 1).await.is_err());
+    assert_eq!(session.buffer_status().buffered_ahead, 0);
+    session.close();
+    assert!(timeout(Duration::from_millis(50), provider.accept())
+        .await
+        .is_err());
+    assert!(!cache.exists(&fx.leaf_piece_cids[1]));
+}
+
+#[tokio::test]
 async fn scoped_multipart_lan_fee_seeks_and_corruption() {
     use foc_cache::fee::seal_stream;
     use foc_cache::lan::{LanGateway, RawContentRef, RetrievalPolicy::LocalOnly};

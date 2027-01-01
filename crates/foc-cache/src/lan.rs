@@ -176,7 +176,159 @@ impl FocCache {
     }
 }
 
+/// Playback owns a fixed policy and network epoch, including while FEE
+/// satisfies reads from already authenticated plaintext.
+pub(crate) trait PlaybackSource: RangeSource {
+    fn is_current(&self) -> bool;
+    fn remote_only(&self) -> bool;
+    fn buffered_end(&self, offset: u64) -> u64;
+    fn look_ahead(&self, offset: u64) -> BoxFut<'_, ()>;
+}
+
+pub(crate) struct RawPlayback {
+    reader: RawContentReader,
+    scope: LanScope,
+}
+
+impl FocCache {
+    pub(crate) async fn raw_playback(
+        self: &Arc<Self>,
+        content: &RawContentRef,
+        policy: RetrievalPolicy,
+        gateways: &[LanGateway],
+    ) -> Result<RawPlayback, FetchError> {
+        let scope = self.lan_scope();
+        let reader = self.open_raw_content(content, policy, gateways).await?;
+        Ok(RawPlayback { reader, scope })
+    }
+}
+
+impl PlaybackSource for RawPlayback {
+    fn is_current(&self) -> bool {
+        self.reader.policy == RetrievalPolicy::DeviceOnly || self.scope.is_current()
+    }
+
+    fn remote_only(&self) -> bool {
+        self.reader.policy == RetrievalPolicy::RemoteOnly
+    }
+
+    fn buffered_end(&self, offset: u64) -> u64 {
+        let verified = self.reader.device_car.is_some()
+            || self
+                .reader
+                .provider_car
+                .as_ref()
+                .is_some_and(|p| p.verified.get().is_some());
+        if verified && self.is_current() && !self.remote_only() {
+            self.reader.size
+        } else {
+            offset
+        }
+    }
+
+    fn look_ahead(&self, _: u64) -> BoxFut<'_, ()> {
+        // Partial raw LAN ranges are provisional. Never bank them as verified.
+        Box::pin(async {})
+    }
+}
+
+impl RangeSource for RawPlayback {
+    fn length(&self) -> BoxFut<'_, Result<u64, FetchError>> {
+        self.reader.length()
+    }
+
+    fn read_at(&self, offset: u64, len: usize) -> BoxFut<'_, Result<Vec<u8>, FetchError>> {
+        Box::pin(async move {
+            if !self.is_current() {
+                return Err(FetchError::Cancelled);
+            }
+            let mut epoch = self.scope.0.clone();
+            let read = async {
+                if self.remote_only() {
+                    // Each independent verification bypasses even the reader-local CAR.
+                    if let Some(provider) = &self.reader.provider_car {
+                        let fresh = ProviderCar {
+                            cache: provider.cache.clone(),
+                            piece: provider.piece.clone(),
+                            root: provider.root.clone(),
+                            size: provider.size,
+                            verified: Default::default(),
+                        };
+                        if offset > fresh.size || len as u64 > fresh.size - offset {
+                            return Err(FetchError::Unavailable(
+                                "outside ciphertext bounds".into(),
+                            ));
+                        }
+                        return fresh.read_at(offset, len).await;
+                    }
+                }
+                self.reader.read_at(offset, len).await
+            };
+            tokio::select! {
+                biased;
+                _ = epoch.changed(), if self.reader.policy != RetrievalPolicy::DeviceOnly => Err(FetchError::Cancelled),
+                result = read => result,
+            }
+        })
+    }
+}
+
+impl PlaybackSource for MultipartReader {
+    fn is_current(&self) -> bool {
+        self.check_scope().is_ok()
+    }
+
+    fn remote_only(&self) -> bool {
+        self.policy == RetrievalPolicy::RemoteOnly
+    }
+
+    /// Contiguous verified ciphertext only. Never count an in-flight slot.
+    fn buffered_end(&self, offset: u64) -> u64 {
+        if !self.is_current() || self.remote_only() {
+            return offset;
+        }
+        let first = self.extents.partition_point(|(stop, _)| *stop <= offset);
+        let recent = self.recent.lock().unwrap();
+        let mut end = offset;
+        for (i, (stop, block)) in self.extents.iter().enumerate().skip(first) {
+            if matches!(block, MultipartBlock::Leaf(_))
+                && !recent
+                    .iter()
+                    .any(|(idx, slot)| *idx == i && slot.get().is_some())
+            {
+                break;
+            }
+            end = *stop;
+        }
+        end
+    }
+
+    fn look_ahead(&self, offset: u64) -> BoxFut<'_, ()> {
+        Box::pin(self.prefetch_next(offset))
+    }
+}
+
 impl MultipartReader {
+    async fn prefetch_next(&self, offset: u64) {
+        if self.remote_only() || !self.is_current() {
+            return;
+        }
+        let first = self.extents.partition_point(|(stop, _)| *stop <= offset);
+        let Some((stop, _)) = self.extents.get(first) else {
+            return;
+        };
+        // Warm at most one missing leaf, never cycle through the entire file.
+        let target = if self.buffered_end(offset) >= *stop {
+            *stop
+        } else {
+            offset
+        };
+        if target < self.size {
+            // A miss stays retryable by the next foreground read.
+            let _ = self.prefetch_at(target).await;
+        }
+    }
+
     /// Warm the verified leaf containing a ciphertext offset. This is caller
     /// paced: dropping the future stops work unless another read needs it.
     pub async fn prefetch_at(&self, offset: u64) -> Result<(), FetchError> {
