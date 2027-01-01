@@ -66,7 +66,11 @@ impl FocCache {
             scope: scope.clone(),
             interface: interface.into(),
             source,
-            destination: MDNS,
+            destination: if source.is_loopback() {
+                SocketAddrV4::new(source, MDNS.port())
+            } else {
+                MDNS
+            },
             window,
             http_timeout,
             cache: Mutex::new(None),
