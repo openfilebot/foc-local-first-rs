@@ -1,5 +1,20 @@
 # foc-local-first-rs
 
+## Multipart ciphertext (foc-cache 0.3.0)
+
+Use `cache.open_multipart(&manifest, &root, policy, &gateways, max_leaf_bytes).await?`
+with a `RawContentRef` for the inner manifest CAR payload, the expected binary
+FBL root CID, and a positive per-leaf byte limit. Supply the wrapping CAR
+piece metadata for device or provider access. The reader requires declared
+leaf lengths and a piece index. It checks the full raw manifest and every
+requested leaf before returning ciphertext. Pass the reader in an `Arc` to
+`FeeRangeSource::open` for authenticated plaintext reads.
+
+`prefetch_at(ciphertext_offset)` warms one verified leaf under the same
+policy. Two recent leaves can remain in session memory, never as installed
+pieces. RemoteOnly skips prefetch and retention. Reopen network-dependent
+readers after calling `cache.on_network_changed()`.
+
 ## Trusted LAN discovery (Linux, raw ciphertext reader)
 
 Capture `let scope = cache.lan_scope();` before evaluating the current
