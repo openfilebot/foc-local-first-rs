@@ -4,6 +4,7 @@ pub mod config;
 pub mod content;
 pub mod fbl_session;
 pub mod fee;
+pub mod lan;
 pub mod media;
 pub mod seekable;
 pub mod registry;

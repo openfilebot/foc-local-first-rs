@@ -1,0 +1,250 @@
+use foc_cache::{
+    config::{Config, PieceRef},
+    fee::seal_stream,
+    lan::{LanGateway, RawContentRef, RetrievalPolicy::*},
+    media::{FeeRangeSource, RangeSource},
+    remote::FetchError,
+    store::DiskStore,
+    FocCache,
+};
+use foc_core::{
+    car::{build_car, cid_for_bytes, CODEC_RAW},
+    fbl::FblCids,
+    piece_cid::compute_piece_cid_v2,
+};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+struct Fixture {
+    dir: PathBuf,
+    plain: Vec<u8>,
+    sealed: Vec<u8>,
+    car: Vec<u8>,
+    content: RawContentRef,
+}
+
+const KEY: [u8; 32] = [19; 32];
+
+impl Fixture {
+    fn new() -> Self {
+        static ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "raw-foc-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let plain: Vec<_> = (0..9203).map(|i| (i % 239) as u8).collect();
+        let sealed = seal_stream(&plain, &KEY, &[1, 2, 3, 4, 5, 6, 7], 4096).unwrap();
+        let cid = cid_for_bytes(CODEC_RAW, &sealed);
+        let car = build_car(&[cid.clone()], &[(cid.clone(), sealed.clone())]);
+        let content = RawContentRef {
+            encrypted_root_cid: FblCids::encode(&cid).unwrap(),
+            logical_size: sealed.len() as u64,
+            car_piece: Some(PieceRef::new(
+                compute_piece_cid_v2(&car),
+                car.len() as u64,
+                vec![],
+            )),
+        };
+        Self {
+            dir,
+            plain,
+            sealed,
+            car,
+            content,
+        }
+    }
+
+    fn cache(&self, install: bool) -> Arc<FocCache> {
+        if install {
+            let disk = DiskStore::open(&self.dir, 1024 * 1024, Duration::ZERO).unwrap();
+            disk.put(
+                &self.content.car_piece.as_ref().unwrap().piece_cid,
+                &self.car,
+            )
+            .unwrap();
+        }
+        Arc::new(FocCache::new(Config::desktop_or_mobile(self.dir.clone())).unwrap())
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[tokio::test]
+async fn device_car_offline_metadata_and_fee_boundaries() {
+    let f = Fixture::new();
+    let cache = f.cache(true);
+    let metadata = serde_json::from_slice(&serde_json::to_vec(&f.content).unwrap()).unwrap();
+    let raw = cache
+        .open_raw_content(&metadata, DeviceOnly, &[])
+        .await
+        .unwrap();
+    assert_eq!(raw.read_at(0, 17).await.unwrap(), f.sealed[..17]);
+    let fee = FeeRangeSource::open(Arc::new(raw), &KEY).await.unwrap();
+    for (at, n) in [(8190, 1013), (4080, 120), (0, 1), (0, 9203)] {
+        assert_eq!(
+            fee.read_at(at as u64, n).await.unwrap(),
+            f.plain[at..at + n]
+        );
+    }
+}
+
+#[tokio::test]
+async fn wrong_root_size_and_transformed_piece_fail_closed() {
+    let mut f = Fixture::new();
+    let cache = f.cache(true);
+    let mut wrong = f.content.clone();
+    wrong.encrypted_root_cid = FblCids::encode(&cid_for_bytes(CODEC_RAW, b"wrong")).unwrap();
+    let mut shorter = f.content.clone();
+    shorter.logical_size -= 1;
+    for invalid in [wrong, shorter] {
+        let raw = cache
+            .open_raw_content(&invalid, DeviceOnly, &[])
+            .await
+            .unwrap();
+        assert!(matches!(
+            raw.read_at(0, 1).await,
+            Err(FetchError::Integrity(_))
+        ));
+    }
+    drop(cache);
+    f.car = f.sealed.clone();
+    let cache = f.cache(true);
+    let raw = cache
+        .open_raw_content(&f.content, DeviceOnly, &[])
+        .await
+        .unwrap();
+    assert!(matches!(
+        raw.read_at(0, 1).await,
+        Err(FetchError::Integrity(_))
+    ));
+}
+
+#[tokio::test]
+async fn remote_only_bypasses_disk_and_local_first_uses_provider_after_lan_miss() {
+    for policy in [RemoteOnly, LocalFirst] {
+        let mut f = Fixture::new();
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lan = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = LanGateway::new(
+            lan.local_addr().unwrap().to_string().parse().unwrap(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let piece = f.content.car_piece.as_mut().unwrap();
+        piece.provider_service_urls = vec![format!("http://{}", provider.local_addr().unwrap())];
+        let cid = piece.piece_cid.clone();
+        let car = f.car.clone();
+        let cache = f.cache(policy == RemoteOnly);
+        let reader = cache
+            .open_raw_content(&f.content, policy, &[gateway])
+            .await
+            .unwrap();
+        let task = tokio::spawn(async move {
+            if policy == LocalFirst {
+                let (mut s, _) = lan.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                assert!(s.read(&mut buf).await.unwrap() > 0);
+                s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+            let (mut s, _) = provider.accept().await.unwrap();
+            let mut buf = Vec::new();
+            while !buf.ends_with(b"\r\n\r\n") {
+                buf.push(s.read_u8().await.unwrap());
+            }
+            assert!(String::from_utf8(buf)
+                .unwrap()
+                .starts_with(&format!("GET /piece/{cid} ")));
+            s.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", car.len()).as_bytes(),
+            )
+            .await
+            .unwrap();
+            s.write_all(&car).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), lan.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            if policy == RemoteOnly {
+                let (a, b) = tokio::join!(reader.read_at(100, 20), reader.read_at(200, 30));
+                assert_eq!(a.unwrap(), f.sealed[100..120]);
+                assert_eq!(b.unwrap(), f.sealed[200..230]);
+            } else {
+                assert_eq!(reader.read_at(100, 20).await.unwrap(), f.sealed[100..120]);
+                assert_eq!(reader.read_at(200, 30).await.unwrap(), f.sealed[200..230]);
+            }
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn lan_sealed_ranges_authenticate_before_plaintext() {
+    for corrupt in [false, true] {
+        let mut f = Fixture::new();
+        let cache = f.cache(false);
+        f.content.car_piece = None;
+        let lan = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = LanGateway::new(
+            lan.local_addr().unwrap().to_string().parse().unwrap(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let reader = cache
+            .open_raw_content(&f.content, LocalOnly, &[gateway])
+            .await
+            .unwrap();
+        let mut body = f.sealed.clone();
+        if corrupt {
+            *body.last_mut().unwrap() ^= 1;
+        }
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut s, _) = lan.accept().await.unwrap();
+                let mut buf = Vec::new();
+                while !buf.ends_with(b"\r\n\r\n") {
+                    buf.push(s.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(buf).unwrap().to_lowercase();
+                let (a, b) = request
+                    .lines()
+                    .find_map(|l| l.strip_prefix("range: bytes="))
+                    .unwrap()
+                    .split_once('-')
+                    .unwrap();
+                let (a, b) = (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap());
+                assert!(b - a + 1 < body.len());
+                s.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len(),b-a+1).as_bytes()).await.unwrap();
+                s.write_all(&body[a..=b]).await.unwrap();
+            }
+        });
+        let fee = FeeRangeSource::open(Arc::new(reader), &KEY).await.unwrap();
+        let result = fee.read_at(8188, 20).await;
+        if corrupt {
+            assert!(matches!(result, Err(FetchError::Integrity(_))));
+        } else {
+            assert_eq!(result.unwrap(), f.plain[8188..8208]);
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+}
