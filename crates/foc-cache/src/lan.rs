@@ -6,9 +6,54 @@ use crate::{config::PieceRef, scheduler::TransferPriority, FocCache};
 use foc_core::fbl::FblCids;
 use foc_core::http_validation::is_rejected_piece_content_type;
 use foc_core::{car, piece_cid};
+use futures_util::future::{BoxFuture, FutureExt, WeakShared};
 use reqwest::{header, Client, StatusCode};
 use sha2::{Digest, Sha256};
-use std::{net::SocketAddrV4, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Mutex};
+use std::{
+    net::SocketAddrV4,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+use tokio::sync::watch;
+
+#[cfg(target_os = "linux")]
+pub(crate) mod discovery;
+
+/// Capture before starting platform DNS-SD, not when its callback arrives.
+/// A late result cannot become a trusted endpoint on a different network.
+#[derive(Clone)]
+pub struct LanScope(watch::Receiver<()>);
+
+impl LanScope {
+    pub fn is_current(&self) -> bool {
+        matches!(self.0.has_changed(), Ok(false))
+    }
+
+    /// For a trusted interface and a numeric address resolved on that interface.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    pub fn gateway(
+        &self,
+        interface: &str,
+        addr: SocketAddrV4,
+        timeout: Duration,
+    ) -> Result<LanGateway, FetchError> {
+        if !self.is_current() {
+            return Err(FetchError::Cancelled);
+        }
+        if interface.is_empty() || interface.as_bytes().contains(&0) {
+            return Err(FetchError::Unavailable("invalid LAN interface".into()));
+        }
+        let gateway = LanGateway::build(addr, timeout, Client::builder().interface(interface))?;
+        gateway.bind(self.clone())?;
+        Ok(gateway)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RetrievalPolicy {
@@ -106,6 +151,10 @@ impl RangeSource for ProviderCar {
 }
 
 impl FocCache {
+    pub fn lan_scope(&self) -> LanScope {
+        LanScope(self.lan_epoch.subscribe())
+    }
+
     /// Build a ciphertext RangeSource for FeeRangeSource::open. No provider
     /// discovery, size probe or gateway I/O is performed during preparation.
     pub async fn open_raw_content(
@@ -116,13 +165,28 @@ impl FocCache {
     ) -> Result<RawContentReader, FetchError> {
         let mut reader =
             RawContentReader::new(&content.encrypted_root_cid, content.logical_size, policy)?;
-        if matches!(
-            policy,
-            RetrievalPolicy::LocalOnly | RetrievalPolicy::LocalFirst
-        ) {
-            reader.gateways.extend_from_slice(gateways);
-        }
+        let scope = self.lan_scope();
+        let attach = |reader: &mut RawContentReader| -> Result<(), FetchError> {
+            if matches!(
+                policy,
+                RetrievalPolicy::LocalOnly | RetrievalPolicy::LocalFirst
+            ) {
+                for gateway in gateways {
+                    gateway.bind(scope.clone())?;
+                    reader.gateways.push(gateway.clone());
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    reader.discovery = self.discovery.lock().unwrap().clone();
+                    if !scope.is_current() {
+                        return Err(FetchError::Cancelled);
+                    }
+                }
+            }
+            Ok(())
+        };
         let Some(piece) = content.car_piece.clone() else {
+            attach(&mut reader)?;
             return Ok(reader);
         };
         let root =
@@ -145,6 +209,7 @@ impl FocCache {
                 None => {}
             }
         }
+        attach(&mut reader)?;
         if matches!(
             policy,
             RetrievalPolicy::LocalFirst | RetrievalPolicy::RemoteOnly
@@ -161,11 +226,18 @@ impl FocCache {
     }
 }
 
+// A gateway and its clones share only active raw HTTP acquisitions. The
+// endpoint and network scope are fixed by the gateway, never by the waiter.
+type RangeKey = (String, u64, u64, usize);
+type Pending = WeakShared<BoxFuture<'static, Result<Vec<u8>, FetchError>>>;
+
 /// One explicitly configured trusted gateway. No hostnames, proxies or redirects.
 #[derive(Clone)]
 pub struct LanGateway {
     addr: SocketAddrV4,
     client: Client,
+    scope: Arc<OnceLock<LanScope>>,
+    active: Arc<Mutex<HashMap<RangeKey, Pending>>>,
 }
 
 fn http(err: reqwest::Error) -> FetchError {
@@ -174,6 +246,22 @@ fn http(err: reqwest::Error) -> FetchError {
 
 impl LanGateway {
     pub fn new(addr: SocketAddrV4, timeout: Duration) -> Result<Self, FetchError> {
+        Self::build(addr, timeout, Client::builder())
+    }
+
+    fn bind(&self, scope: LanScope) -> Result<(), FetchError> {
+        let bound = self.scope.get_or_init(|| scope.clone());
+        if !bound.0.same_channel(&scope.0) || !bound.is_current() {
+            return Err(FetchError::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn build(
+        addr: SocketAddrV4,
+        timeout: Duration,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self, FetchError> {
         if !(addr.ip().is_private() || addr.ip().is_loopback())
             || addr.port() == 0
             || timeout.is_zero()
@@ -182,16 +270,60 @@ impl LanGateway {
                 "invalid LAN endpoint or timeout".into(),
             ));
         }
-        let client = Client::builder()
+        let client = builder
+            .pool_max_idle_per_host(0)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .build()
             .map_err(http)?;
-        Ok(Self { addr, client })
+        Ok(Self {
+            addr,
+            client,
+            scope: Default::default(),
+            active: Default::default(),
+        })
     }
 
     async fn fetch(
+        &self,
+        root: &str,
+        size: u64,
+        start: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, FetchError> {
+        let shared = {
+            let key = (root.to_owned(), size, start, len);
+            let mut active = self.active.lock().unwrap();
+            active.retain(|_, pending| pending.upgrade().is_some());
+            if let Some(pending) = active.get(&key).and_then(WeakShared::upgrade) {
+                pending
+            } else {
+                let gateway = self.clone();
+                let cid = root.to_owned();
+                let pending = async move { gateway.request(&cid, size, start, len).await }
+                    .boxed()
+                    .shared();
+                active.insert(key, pending.downgrade().expect("unpolled request"));
+                pending
+            }
+        };
+        // Only readers own strong handles. Cancelling the last waiter drops
+        // the HTTP future; a single cancelled waiter cannot abort a peer.
+        let Some(scope) = self.scope.get() else {
+            return shared.await;
+        };
+        let mut epoch = scope.0.clone();
+        tokio::select! {
+            biased;
+            _ = epoch.changed() => Err(FetchError::Cancelled),
+            result = shared => {
+                if scope.is_current() { result } else { Err(FetchError::Cancelled) }
+            }
+        }
+    }
+
+    async fn request(
         &self,
         root: &str,
         size: u64,
@@ -271,6 +403,8 @@ pub struct RawContentReader {
     provider_car: Option<ProviderCar>,
     local_error: Option<String>,
     gateways: Vec<LanGateway>,
+    #[cfg(target_os = "linux")]
+    discovery: Option<Arc<discovery::Browser>>,
     remote: Option<Arc<dyn RangeSource>>,
 }
 
@@ -297,6 +431,8 @@ impl RawContentReader {
             provider_car: None,
             local_error: None,
             gateways: Vec::new(),
+            #[cfg(target_os = "linux")]
+            discovery: None,
             remote: None,
         })
     }
@@ -336,6 +472,27 @@ impl RawContentReader {
         Ok(())
     }
 
+    async fn try_gateways(
+        &self,
+        gateways: &[LanGateway],
+        start: u64,
+        len: usize,
+        last: &mut FetchError,
+    ) -> Result<Option<Vec<u8>>, FetchError> {
+        for gateway in gateways {
+            match gateway.fetch(&self.root, self.size, start, len).await {
+                Ok(bytes) => match self.check(&bytes, len as u64) {
+                    Ok(()) => return Ok(Some(bytes)),
+                    Err(e) => *last = e,
+                },
+                Err(FetchError::Cancelled) => return Err(FetchError::Cancelled),
+                Err(e) if !matches!(last, FetchError::Integrity(_)) => *last = e,
+                Err(_) => {}
+            }
+        }
+        Ok(None)
+    }
+
     async fn read(&self, start: u64, len: usize) -> Result<Vec<u8>, FetchError> {
         if start > self.size || len as u64 > self.size - start {
             return Err(FetchError::Unavailable("outside ciphertext bounds".into()));
@@ -360,12 +517,27 @@ impl RawContentReader {
             self.policy,
             RetrievalPolicy::LocalOnly | RetrievalPolicy::LocalFirst
         ) {
-            for gateway in &self.gateways {
-                match gateway.fetch(&self.root, self.size, start, len).await {
-                    Ok(bytes) => match self.check(&bytes, len as u64) {
-                        Ok(()) => return Ok(bytes),
-                        Err(e) => last = e,
-                    },
+            // Resolve only after all configured gateways miss. Discovery and
+            // the result cache are shared across readers on this network.
+            if let Some(bytes) = self
+                .try_gateways(&self.gateways, start, len, &mut last)
+                .await?
+            {
+                return Ok(bytes);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(browser) = &self.discovery {
+                match browser.resolve().await {
+                    Ok(mut found) => {
+                        found.retain(|candidate| {
+                            !self.gateways.iter().any(|g| g.addr == candidate.addr)
+                        });
+                        if let Some(bytes) =
+                            self.try_gateways(&found, start, len, &mut last).await?
+                        {
+                            return Ok(bytes);
+                        }
+                    }
                     Err(FetchError::Cancelled) => return Err(FetchError::Cancelled),
                     Err(e) if !matches!(last, FetchError::Integrity(_)) => last = e,
                     Err(_) => {}

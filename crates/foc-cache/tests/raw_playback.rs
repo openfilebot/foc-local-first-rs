@@ -28,6 +28,101 @@ struct Fixture {
 
 const KEY: [u8; 32] = [19; 32];
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn network_change_revokes_inflight_and_late_gateways_without_fallback() {
+    let mut f = Fixture::new();
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    f.content.car_piece.as_mut().unwrap().provider_service_urls =
+        vec![format!("http://{}", provider.local_addr().unwrap())];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string().parse().unwrap();
+    let cache = f.cache(false);
+    let old = cache.lan_scope();
+    let timeout = Duration::from_secs(20);
+    let gateway = old.gateway("lo", addr, timeout).unwrap();
+    let reader = cache
+        .open_raw_content(&f.content, LocalFirst, std::slice::from_ref(&gateway))
+        .await
+        .unwrap();
+    let task = tokio::spawn(async move { reader.read_at(0, 2).await });
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut buf = [0; 1024];
+    assert!(socket.read(&mut buf).await.unwrap() > 0);
+    cache.on_network_changed();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(FetchError::Cancelled)
+    ));
+    assert!(!old.is_current());
+    assert!(matches!(
+        old.gateway("lo", addr, timeout),
+        Err(FetchError::Cancelled)
+    ));
+    assert!(matches!(
+        cache
+            .open_raw_content(&f.content, LocalOnly, &[gateway])
+            .await,
+        Err(FetchError::Cancelled)
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), provider.accept())
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err()
+    );
+
+    // Same numeric address is eligible only after fresh authorization.
+    let new = cache.lan_scope().gateway("lo", addr, timeout).unwrap();
+    let reader = cache
+        .open_raw_content(&f.content, LocalOnly, &[new])
+        .await
+        .unwrap();
+    let task = tokio::spawn(async move { reader.read_at(0, 2).await });
+    let (mut fresh, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(fresh.read(&mut buf).await.unwrap() > 0);
+    fresh.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/{}\r\nContent-Length: 2\r\n\r\n", f.sealed.len()).as_bytes()).await.unwrap();
+    fresh.write_all(&f.sealed[..2]).await.unwrap();
+    assert_eq!(task.await.unwrap().unwrap(), f.sealed[..2]);
+}
+
+#[tokio::test]
+async fn network_change_preserves_verified_device_hits() {
+    let f = Fixture::new();
+    let cache = f.cache(true);
+    let gateway = LanGateway::new("127.0.0.1:1".parse().unwrap(), Duration::from_secs(1)).unwrap();
+    let mut missing = f.content.clone();
+    missing.car_piece = None;
+    let old = cache
+        .open_raw_content(&missing, LocalOnly, std::slice::from_ref(&gateway))
+        .await
+        .unwrap();
+    cache.on_network_changed();
+    assert!(matches!(
+        old.read_at(0, 1).await,
+        Err(FetchError::Cancelled)
+    ));
+    let reader = cache
+        .open_raw_content(&f.content, LocalOnly, &[gateway])
+        .await
+        .unwrap();
+    cache.on_network_changed();
+    assert_eq!(reader.read_at(0, 8).await.unwrap(), f.sealed[..8]);
+}
+
 impl Fixture {
     fn new() -> Self {
         static ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

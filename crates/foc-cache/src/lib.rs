@@ -27,6 +27,9 @@ use store::{DiskStore, SparseArenaStore};
 pub use scheduler::TransferPriority;
 
 pub struct FocCache {
+    #[cfg(target_os = "linux")]
+    discovery: std::sync::Mutex<Option<Arc<lan::discovery::Browser>>>,
+    lan_epoch: tokio::sync::watch::Sender<()>,
     config: Config,
     stats: Arc<EndpointStats>,
     registry: Arc<FilecoinRegistry>,
@@ -57,6 +60,9 @@ impl FocCache {
             .as_ref()
             .and_then(|d| stream::SpillCache::open(d.join("stream-spill"), config.stream_disk_cache_bytes));
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            discovery: Default::default(),
+            lan_epoch: tokio::sync::watch::channel(()).0,
             config,
             stats,
             registry,
@@ -140,6 +146,14 @@ impl FocCache {
     }
 
     pub fn on_network_changed(&self) {
+        #[cfg(target_os = "linux")]
+        let mut discovery = self.discovery.lock().unwrap();
+        self.lan_epoch.send_replace(());
+        #[cfg(target_os = "linux")]
+        {
+            *discovery = None;
+            drop(discovery);
+        }
         self.stats.on_network_changed();
         self.registry.on_network_changed();
     }

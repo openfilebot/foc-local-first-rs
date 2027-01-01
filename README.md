@@ -1,5 +1,28 @@
 # foc-local-first-rs
 
+## Trusted LAN discovery (Linux, raw ciphertext reader)
+
+Capture `let scope = cache.lan_scope();` before evaluating the current
+network. On an approved LAN call
+`cache.enable_lan_discovery(&scope, interface, local_ipv4, discovery_window, http_timeout)?`
+with the assigned interface address and two positive durations. Use
+`cache.open_raw_content(&content, policy, &gateways)` on the same cache.
+Only LocalOnly and LocalFirst query after a device and configured-gateway
+miss. DeviceOnly and RemoteOnly do not discover. Binding failure never
+falls back to an unbound LAN request. On network changes call
+`cache.on_network_changed()`, reauthorize the new network and reopen
+cancelled readers under the same policy.
+
+The browser sends a PTR query for `_haven-ipfs._tcp.local.` from an
+ephemeral UDP port on the selected interface. The Vault responder must
+echo the transaction ID via unicast from port 5353 and include PTR, SRV,
+TXT (`v=1`, `path=/ipfs/`, `range=bytes`) and a matching local A record
+in one response. The advertised IPv4 address must match the sender.
+No public DNS or inventory lookup is used. Positive hints expire at the
+shortest record TTL or ten seconds, whichever comes first. This is not a
+general DNS-SD browser: split records and IPv6-only endpoints are not
+supported. Advertisements are not proof of local-only Kubo operation.
+
 A pure-Rust, local-first retrieval, multi-provider HTTP `Range` multiplexing, cryptographic verification, and caching engine for **Filecoin Onchain Cloud (FOC)** content uploaded via `synapse-sdk` and **Haven-AOL** (`CARv1`, `FBL`, `FEE`).
 
 `foc-local-first-rs` brings the battle-tested architecture of [`foc-local-first-android`](https://github.com/Haven-hvn/foc-local-first-android) (`foc-cache` v0.11.1) — modeled after `logos-storage-nim`'s `NetworkStore` + `RepoStore` — to Rust, with first-class support for:

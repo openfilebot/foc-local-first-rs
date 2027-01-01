@@ -43,6 +43,63 @@ async fn serve(response: &'static str) -> (LanGateway, tokio::task::JoinHandle<S
 }
 
 #[tokio::test]
+async fn shared_lan_read_survives_cancellation_and_does_not_cache_ranges() {
+    let (listener, gateway) = endpoint().await;
+    let reader = RawContentReader::new(&root(), 10, LocalOnly)
+        .unwrap()
+        .with_gateway(gateway.clone());
+    let peer = RawContentReader::new(&root(), 10, LocalFirst)
+        .unwrap()
+        .with_gateway(gateway);
+    let mut first = reader.read_at(2, 4);
+    let mut socket = tokio::select! {
+        _ = &mut first => panic!("first reader finished before a response"),
+        stream = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            assert!(stream.read(&mut buf).await.unwrap() > 0);
+            stream
+        } => stream,
+    };
+    let mut next = peer.read_at(2, 4);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    drop(first);
+    socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/10\r\nContent-Length: 4\r\n\r\nnthe").await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), next)
+            .await
+            .unwrap()
+            .unwrap(),
+        b"nthe"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    drop(listener);
+    assert!(reader.read_at(2, 4).await.is_err());
+}
+
+#[tokio::test]
+async fn shared_gateway_miss_does_not_share_provider_fallback() {
+    let (gateway, task) = serve("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+    let remote = Arc::new(MemorySource(DATA.to_vec()));
+    let local = RawContentReader::new(&root(), 10, LocalOnly)
+        .unwrap()
+        .with_gateway(gateway.clone())
+        .with_remote(remote.clone());
+    let normal = RawContentReader::new(&root(), 10, LocalFirst)
+        .unwrap()
+        .with_gateway(gateway)
+        .with_remote(remote);
+    let (a, b) = tokio::join!(local.read_at(0, 3), normal.read_at(0, 3));
+    assert!(matches!(a, Err(FetchError::Unavailable(_))));
+    assert_eq!(b.unwrap(), b"syn");
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn exact_seek_and_known_length() {
     let (gateway, task) = serve("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/10\r\nContent-Length: 4\r\n\r\nnthe").await;
     let reader = RawContentReader::new(&root(), 10, LocalOnly)
